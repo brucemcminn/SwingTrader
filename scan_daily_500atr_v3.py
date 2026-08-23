@@ -17,7 +17,7 @@ from indicators import rsi, supertrend
 # === S3 CONFIG ===
 # If S3_BUCKET is unset, falls back to local-file mode (original behavior) for testing.
 S3_BUCKET = os.getenv("S3_BUCKET", "")
-S3_PREFIX = os.getenv("S3_PREFIX", "stock_picker").strip("/")
+S3_PREFIX = os.getenv("S3_PREFIX", "swing_trader").strip("/")
 FORCE_RERUN = os.getenv("FORCE_RERUN", "").lower() == "true"
 
 LATEST_UNIVERSE_KEY = f"{S3_PREFIX}/control/latest_universe.txt"
