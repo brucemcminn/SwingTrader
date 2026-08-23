@@ -1,210 +1,321 @@
 #!/usr/bin/env python3
 """
-Build ATR-based trading universe from NASDAQ-listed symbols only,
-using a local nasdaqlisted.csv file (pipe-delimited).
+500ATR - Universe Builder (AWS-ready)
+
+Build an ATR%-ranked trading universe from a NASDAQ-listed symbols file,
+write outputs to S3 (or local) for downstream scanning.
 
 Inputs:
-- nasdaqlisted.csv
+- NASDAQ_list.csv (pipe-delimited) with at least a 'Symbol' column
 
 Outputs:
-- atr_universe_full.csv : all symbols with ATR and ATR%
-- atr_top500.csv        : final universe, ranked by ATR%, with pinned ETFs
+- s3://<bucket>/<prefix>/universe/raw/atr_universe_full_<YYYYMMDD>.csv
+- s3://<bucket>/<prefix>/universe/raw/atr_top500_<YYYYMMDD>.csv
+- s3://<bucket>/<prefix>/control/latest_universe.txt     (points to latest top500 key)
+
+Notes:
+- Designed to run in AWS Lambda or anywhere.
+- Configuration via environment variables; sensible defaults for local use.
 """
 
+from __future__ import annotations
+
+import os
 import sys
 import time
 import traceback
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 import pandas as pd
+import requests
 import yfinance as yf
 
-# ---------- CONFIG ----------
-BASE_DIR = Path(".")
-NASDAQ_FILE = BASE_DIR / "NASDAQ_list.csv"
-
-FULL_OUT_FILE = BASE_DIR / "atr_universe_full.csv"
-TOP_OUT_FILE = BASE_DIR / "atr_top500.csv"
-
-LOOKBACK_PERIOD = "90d"
-ATR_LENGTH = 14
-
-MIN_PRICE = 5.0
-MIN_BARS = ATR_LENGTH + 5
-
-# Always-include ETFs (broad + precious metals)
-ALWAYS_INCLUDE = [
-    "SPY",  # S&P 500
-    "QQQ",  # NASDAQ-100
-    "IWM",  # Russell 2000
-    "GLD",  # Gold
-    "IAU",  # Gold
-    "SGOL", # Gold
-    "PHYS", # Gold (closed-end but trades like ETF)
-    "SLV",  # Silver
-]
+try:
+    import boto3  # optional for local runs
+except Exception:  # pragma: no cover
+    boto3 = None
 
 
-# ---------- HELPERS ----------
+# -------------------- CONFIG --------------------
 
-def build_raw_universe_from_nasdaq() -> pd.DataFrame:
+@dataclass(frozen=True)
+class Config:
+    # Data source
+    nasdaq_file: Path = Path(os.getenv("NASDAQ_FILE", "/tmp/NASDAQ_list.csv"))
+    # If set, fetch a fresh symbol directory to nasdaq_file before building the universe.
+    # NASDAQ Trader publishes a pipe-delimited directory in the same shape this script expects.
+    nasdaq_url: str = os.getenv(
+        "NASDAQ_URL",
+        "https://ftp.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt",
+    )
+
+    # Universe build params
+    lookback_period: str = os.getenv("LOOKBACK_PERIOD", "90d")
+    atr_length: int = int(os.getenv("ATR_LENGTH", "14"))
+    min_price: float = float(os.getenv("MIN_PRICE", "5.0"))
+    min_bars: int = int(os.getenv("MIN_BARS", "19"))  # default: ATR_LENGTH + 5-ish
+    polite_sleep_seconds: float = float(os.getenv("POLITE_SLEEP_SECONDS", "0.01"))
+
+    # Output mode
+    out_mode: str = os.getenv("OUT_MODE", "s3").lower()  # "s3" or "local"
+
+    # Local output directory (if OUT_MODE=local)
+    out_dir: Path = Path(os.getenv("OUT_DIR", "."))
+
+    # S3 output (if OUT_MODE=s3)
+    s3_bucket: str = os.getenv("S3_BUCKET", "")
+    s3_prefix: str = os.getenv("S3_PREFIX", "500atr").strip("/")
+
+    # Always-include symbols (comma-separated)
+    always_include_csv: str = os.getenv(
+        "ALWAYS_INCLUDE",
+        "SPY,QQQ,IWM,GLD,IAU,SGOL,PHYS,SLV",
+    )
+
+
+def utc_datestr() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%d")
+
+
+def always_include_list(cfg: Config) -> list[str]:
+    return [s.strip().upper() for s in cfg.always_include_csv.split(",") if s.strip()]
+
+
+def fetch_nasdaq_list(cfg: Config) -> None:
     """
-    Read nasdaqlisted.csv (pipe-delimited) and return a cleaned universe
-    with a 'Symbol' column.
+    Download the current NASDAQ symbol directory to cfg.nasdaq_file.
+    Skipped if NASDAQ_URL is unset (falls back to a pre-supplied file).
     """
-    if not NASDAQ_FILE.exists():
-        raise FileNotFoundError(f"Missing {NASDAQ_FILE}. Put nasdaqlisted.csv in {BASE_DIR}")
+    if not cfg.nasdaq_url:
+        return
 
-    print(f"Reading NASDAQ symbols from {NASDAQ_FILE}")
-    df = pd.read_csv(NASDAQ_FILE, sep="|")
+    resp = requests.get(cfg.nasdaq_url, timeout=30)
+    resp.raise_for_status()
 
-    # Normalize column names and symbol
+    cfg.nasdaq_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg.nasdaq_file.write_text(resp.text, encoding="utf-8")
+    print(f"Fetched NASDAQ symbol directory → {cfg.nasdaq_file} ({len(resp.text)} bytes)")
+
+
+# -------------------- IO HELPERS --------------------
+
+def require_s3(cfg: Config):
+    if cfg.out_mode != "s3":
+        return
+    if not cfg.s3_bucket:
+        raise ValueError("OUT_MODE=s3 requires S3_BUCKET env var.")
+    if boto3 is None:
+        raise RuntimeError("boto3 is required for S3 output mode.")
+
+
+def write_df_local(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, index=False)
+
+
+def write_text_local(text: str, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def write_df_s3(df: pd.DataFrame, bucket: str, key: str) -> None:
+    require = boto3.client("s3")
+    csv_bytes = df.to_csv(index=False).encode("utf-8")
+    require.put_object(Bucket=bucket, Key=key, Body=csv_bytes)
+
+
+def write_text_s3(text: str, bucket: str, key: str) -> None:
+    require = boto3.client("s3")
+    require.put_object(Bucket=bucket, Key=key, Body=text.encode("utf-8"))
+
+
+def put_outputs(cfg: Config, full_df: pd.DataFrame, top_df: pd.DataFrame) -> dict[str, str]:
+    """
+    Returns a dict of output locations (local paths or S3 keys).
+    """
+    date_tag = utc_datestr()
+
+    full_name = f"atr_universe_full_{date_tag}.csv"
+    top_name = f"atr_top500_{date_tag}.csv"
+
+    if cfg.out_mode == "local":
+        full_path = cfg.out_dir / full_name
+        top_path = cfg.out_dir / top_name
+        latest_path = cfg.out_dir / "latest_universe.txt"
+
+        write_df_local(full_df, full_path)
+        write_df_local(top_df, top_path)
+        write_text_local(top_name, latest_path)
+
+        return {
+            "full": str(full_path),
+            "top": str(top_path),
+            "latest": str(latest_path),
+        }
+
+    # S3 mode
+    require_s3(cfg)
+    full_key = f"{cfg.s3_prefix}/universe/raw/{full_name}"
+    top_key = f"{cfg.s3_prefix}/universe/raw/{top_name}"
+    latest_key = f"{cfg.s3_prefix}/control/latest_universe.txt"
+
+    write_df_s3(full_df, cfg.s3_bucket, full_key)
+    write_df_s3(top_df, cfg.s3_bucket, top_key)
+    write_text_s3(top_key, cfg.s3_bucket, latest_key)  # store key pointer, not filename
+
+    return {"full": full_key, "top": top_key, "latest": latest_key}
+
+
+# -------------------- CORE LOGIC --------------------
+
+def build_raw_universe_from_nasdaq(cfg: Config) -> pd.DataFrame:
+    """
+    Read NASDAQ_list.csv (pipe-delimited) and return a cleaned universe with a 'Symbol' column.
+    """
+    if not cfg.nasdaq_file.exists():
+        raise FileNotFoundError(
+            f"Missing {cfg.nasdaq_file}. Provide NASDAQ_list.csv or set NASDAQ_FILE."
+        )
+
+    df = pd.read_csv(cfg.nasdaq_file, sep="|")
     df.columns = [c.strip() for c in df.columns]
+
     if "Symbol" not in df.columns:
-        raise ValueError("nasdaqlisted.csv must have a 'Symbol' column")
+        raise ValueError("NASDAQ_list.csv must have a 'Symbol' column")
 
     df["Symbol"] = df["Symbol"].astype(str).str.strip().str.upper()
 
-    # Drop test issues if column present
     if "Test Issue" in df.columns:
         df = df[df["Test Issue"] != "Y"]
 
-    # Optional: filter out obvious non-common stuff (rights, units, warrants, prefs etc.)
     if "Security Name" in df.columns:
-        junk_keywords = ["Warrant", "Warrants", "Unit", "Units", "Right", "Rights",
-                         "Preferred", "Preference", "Depositary Share", "Notes"]
+        junk_keywords = [
+            "Warrant", "Warrants", "Unit", "Units", "Right", "Rights",
+            "Preferred", "Preference", "Depositary Share", "Notes",
+        ]
         pat = "|".join(junk_keywords)
         df = df[~df["Security Name"].str.contains(pat, case=False, na=False)]
 
     df = df.drop_duplicates(subset=["Symbol"]).reset_index(drop=True)
-    print(f"Raw NASDAQ universe size after filters: {len(df)} symbols")
     return df[["Symbol"]]
 
 
-def true_range(df: pd.DataFrame) -> pd.Series:
-    high = df["High"]
-    low = df["Low"]
-    close = df["Close"]
+def true_range(ohlc: pd.DataFrame) -> pd.Series:
+    high = ohlc["High"]
+    low = ohlc["Low"]
+    close = ohlc["Close"]
     prev_close = close.shift(1)
 
     tr1 = high - low
     tr2 = (high - prev_close).abs()
     tr3 = (low - prev_close).abs()
-
     return pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
 
 
-def atr(df: pd.DataFrame, length: int = ATR_LENGTH) -> pd.Series:
-    tr = true_range(df)
+def atr(ohlc: pd.DataFrame, length: int) -> pd.Series:
+    tr = true_range(ohlc)
     return tr.ewm(alpha=1 / length, adjust=False).mean()
 
 
-def fetch_ohlcv(symbol: str) -> pd.DataFrame | None:
+def fetch_ohlcv(symbol: str, period: str) -> Optional[pd.DataFrame]:
+    """
+    Fetch daily OHLCV for a single symbol; returns None on failure.
+    """
     try:
         df = yf.download(
             symbol,
-            period=LOOKBACK_PERIOD,
+            period=period,
             interval="1d",
             auto_adjust=False,
             progress=False,
+            threads=False,  # more predictable in Lambda
         )
-        if df.empty:
+        if df is None or df.empty:
             return None
 
+        # yfinance sometimes returns MultiIndex columns
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
 
-        required_cols = {"Open", "High", "Low", "Close", "Volume"}
-        if not required_cols.issubset(df.columns):
+        required = {"Open", "High", "Low", "Close", "Volume"}
+        if not required.issubset(df.columns):
             return None
 
-        return df
+        # Ensure we have standard column names / types
+        return df[["Open", "High", "Low", "Close", "Volume"]].dropna()
     except Exception:
         return None
 
 
-def build_atr_universe():
-    raw_universe = build_raw_universe_from_nasdaq()
-    symbols = raw_universe["Symbol"].tolist()
-
-    rows = []
+def build_atr_universe(cfg: Config) -> tuple[pd.DataFrame, pd.DataFrame]:
+    raw = build_raw_universe_from_nasdaq(cfg)
+    symbols = raw["Symbol"].tolist()
     total = len(symbols)
-    print(f"Computing ATR for up to {total} NASDAQ symbols...")
+
+    min_bars = max(cfg.min_bars, cfg.atr_length + 5)
+
+    rows: list[dict] = []
 
     for i, sym in enumerate(symbols, start=1):
         if i % 200 == 0:
-            print(f"  Processed {i}/{total} symbols...")
+            print(f"Processed {i}/{total}")
 
-        df = fetch_ohlcv(sym)
-        if df is None or len(df) < MIN_BARS:
+        ohlc = fetch_ohlcv(sym, cfg.lookback_period)
+        if ohlc is None or len(ohlc) < min_bars:
             continue
 
-        last = df.iloc[-1]
-        try:
-            close = float(last["Close"])
-        except Exception:
+        close = float(ohlc["Close"].iloc[-1])
+        if close < cfg.min_price:
             continue
 
-        if close < MIN_PRICE:
-            continue
-
-        df["ATR"] = atr(df)
-        last = df.iloc[-1]
-        try:
-            atr_val = float(last["ATR"])
-        except Exception:
-            continue
+        ohlc = ohlc.copy()
+        ohlc["ATR"] = atr(ohlc, cfg.atr_length)
+        atr_val = float(ohlc["ATR"].iloc[-1])
 
         if atr_val <= 0 or close <= 0:
             continue
-
-        atr_pct = atr_val / close
 
         rows.append(
             {
                 "symbol": sym,
                 "close": close,
                 "atr": atr_val,
-                "atr_pct": atr_pct,
+                "atr_pct": atr_val / close,
             }
         )
 
-        # Small pause to be polite to Yahoo
-        time.sleep(0.01)
+        if cfg.polite_sleep_seconds > 0:
+            time.sleep(cfg.polite_sleep_seconds)
 
     if not rows:
-        print("No symbols passed ATR universe filters.")
-        return
+        raise RuntimeError("No symbols passed ATR universe filters.")
 
-    full_df = pd.DataFrame(rows)
-    full_df = full_df.sort_values("atr_pct", ascending=False).reset_index(drop=True)
+    full_df = (
+        pd.DataFrame(rows)
+        .sort_values("atr_pct", ascending=False)
+        .reset_index(drop=True)
+    )
 
-    full_df.to_csv(FULL_OUT_FILE, index=False)
-    print(f"Saved full ATR universe ({len(full_df)} symbols) to {FULL_OUT_FILE}")
-
-    # Build ATR top 500 + pinned ETFs
+    # Build Top 500
     top_df = full_df.head(500).copy()
     top_symbols = set(top_df["symbol"].tolist())
 
-    for pinned in ALWAYS_INCLUDE:
-        if pinned not in top_symbols:
-            row = full_df[full_df["symbol"] == pinned]
-            if not row.empty:
-                top_df = pd.concat([top_df, row], ignore_index=True)
-                top_symbols.add(pinned)
-            else:
-                # If not present in full_df (e.g. NYSE-only ETF),
-                # still add a bare row so the scanner sees it
-                top_df = pd.concat(
-                    [
-                        top_df,
-                        pd.DataFrame(
-                            [{"symbol": pinned, "close": None, "atr": None, "atr_pct": None}]
-                        ),
-                    ],
-                    ignore_index=True,
-                )
-                top_symbols.add(pinned)
+    # Pinned symbols
+    for pinned in always_include_list(cfg):
+        if pinned in top_symbols:
+            continue
+        match = full_df[full_df["symbol"] == pinned]
+        if not match.empty:
+            top_df = pd.concat([top_df, match], ignore_index=True)
+        else:
+            top_df = pd.concat(
+                [top_df, pd.DataFrame([{"symbol": pinned, "close": None, "atr": None, "atr_pct": None}])],
+                ignore_index=True,
+            )
+        top_symbols.add(pinned)
 
     top_df = (
         top_df.sort_values("atr_pct", ascending=False)
@@ -212,19 +323,52 @@ def build_atr_universe():
         .reset_index(drop=True)
     )
 
+    # Output format that downstream scanner expects
     final_universe = top_df[["symbol"]].rename(columns={"symbol": "SYMBOL"})
-    final_universe.to_csv(TOP_OUT_FILE, index=False)
-    print(f"Saved ATR-top NASDAQ universe ({len(final_universe)} symbols) to {TOP_OUT_FILE}")
+
+    return full_df, final_universe
 
 
-def main():
+# -------------------- ENTRYPOINTS --------------------
+
+def lambda_handler(event, context):
+    """
+    AWS Lambda entrypoint.
+
+    Required env vars (S3 mode):
+    - OUT_MODE=s3
+    - S3_BUCKET=<bucket>
+    Optional:
+    - S3_PREFIX=500atr
+    - NASDAQ_FILE=NASDAQ_list.csv  (must be packaged with function or provided via /tmp download)
+    """
+    cfg = Config()
+    print(f"Config: OUT_MODE={cfg.out_mode} S3_BUCKET={cfg.s3_bucket} S3_PREFIX={cfg.s3_prefix}")
+
+    fetch_nasdaq_list(cfg)
+    full_df, top_df = build_atr_universe(cfg)
+    outputs = put_outputs(cfg, full_df, top_df)
+
+    return {
+        "statusCode": 200,
+        "outputs": outputs,
+        "counts": {"full": int(len(full_df)), "top": int(len(top_df))},
+        "date_utc": utc_datestr(),
+    }
+
+
+def main() -> int:
+    cfg = Config()
     try:
-        build_atr_universe()
+        fetch_nasdaq_list(cfg)
+        full_df, top_df = build_atr_universe(cfg)
+        outputs = put_outputs(cfg, full_df, top_df)
+        print(f"Wrote outputs: {outputs}")
+        return 0
     except Exception:
-        print("Error while building ATR universe:")
         traceback.print_exc()
-        sys.exit(1)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

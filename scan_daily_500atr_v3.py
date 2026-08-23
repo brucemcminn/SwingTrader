@@ -1,8 +1,12 @@
 # scan_daily_500atr.py
 
+import os
+import io
 import pandas as pd
 import yfinance as yf
 import traceback
+import boto3
+import botocore
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -10,12 +14,61 @@ from pathlib import Path
 
 from indicators import rsi, supertrend
 
-# History file
+# === S3 CONFIG ===
+# If S3_BUCKET is unset, falls back to local-file mode (original behavior) for testing.
+S3_BUCKET = os.getenv("S3_BUCKET", "")
+S3_PREFIX = os.getenv("S3_PREFIX", "stock_picker").strip("/")
+FORCE_RERUN = os.getenv("FORCE_RERUN", "").lower() == "true"
+
+LATEST_UNIVERSE_KEY = f"{S3_PREFIX}/control/latest_universe.txt"
+HISTORY_KEY = f"{S3_PREFIX}/scans/history/daily_long_candidates_top500atr.csv"
+LAST_SCAN_KEY = f"{S3_PREFIX}/control/last_scan_date.txt"
+
+s3 = boto3.client("s3") if S3_BUCKET else None
+
+# History file (local-mode fallback)
 OUT_FILE = Path("daily_long_candidates_top500atr.csv")
 
-# Get symbols from pre-defined list
+
+def _s3_get_text(key: str) -> str | None:
+    try:
+        obj = s3.get_object(Bucket=S3_BUCKET, Key=key)
+        return obj["Body"].read().decode("utf-8")
+    except botocore.exceptions.ClientError as e:
+        code = e.response.get("Error", {}).get("Code", "")
+        if code in ("NoSuchKey", "404"):
+            return None
+        raise
+
+
+def already_ran_today(today_str: str) -> bool:
+    if not S3_BUCKET or FORCE_RERUN:
+        return False
+    last = _s3_get_text(LAST_SCAN_KEY)
+    return last is not None and last.strip() == today_str
+
+
+def mark_ran_today(today_str: str) -> None:
+    if not S3_BUCKET:
+        return
+    s3.put_object(Bucket=S3_BUCKET, Key=LAST_SCAN_KEY, Body=today_str)
+
+
+# Get symbols from the current universe (S3 pointer, or local file if S3 unset)
 def get_symbols() -> list[str]:
-    df = pd.read_csv("atr_top500.csv")
+    if S3_BUCKET:
+        top500_key = _s3_get_text(LATEST_UNIVERSE_KEY)
+        if not top500_key:
+            raise RuntimeError(f"No universe pointer found at s3://{S3_BUCKET}/{LATEST_UNIVERSE_KEY}")
+        top500_key = top500_key.strip()
+        print(f"Universe pointer → s3://{S3_BUCKET}/{top500_key}")
+        csv_text = _s3_get_text(top500_key)
+        if csv_text is None:
+            raise RuntimeError(f"Universe file missing at s3://{S3_BUCKET}/{top500_key}")
+        df = pd.read_csv(io.StringIO(csv_text))
+    else:
+        df = pd.read_csv("atr_top500.csv")
+
     return df["SYMBOL"].astype(str).str.strip().tolist()
 
 # Get OHLCV from Yahoo finance and normalize
@@ -98,6 +151,12 @@ def is_long_candidate(df: pd.DataFrame) -> bool:
 
 
 def main():
+    today_str = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
+
+    if already_ran_today(today_str):
+        print(f"Already scanned today ({today_str}); skipping. Set FORCE_RERUN=true to override.")
+        return
+
     symbols = get_symbols()
     print(f"Scanning {len(symbols)} top 500 symbols using ATR...")
 
@@ -134,6 +193,7 @@ def main():
 
     if not candidates:
         print("No candidates today with current rules.")
+        mark_ran_today(today_str)
         return
 
     result = pd.DataFrame(candidates).sort_values("rsi")
@@ -144,10 +204,27 @@ def main():
     print("\n=== Daily Long Candidates (sorted by RSI) ===")
     print(result.to_string(index=False))
 
-    # --- Write/append to CSV for PBI consumption ---
-    write_header = not OUT_FILE.exists()
-    result.to_csv(OUT_FILE, index=False, mode="a", header=write_header)
-    print(f"\nSaved {len(result)} rows to {OUT_FILE}")
+    # --- Write/append results for PBI consumption ---
+    if S3_BUCKET:
+        existing_text = _s3_get_text(HISTORY_KEY)
+        buf = io.StringIO()
+        write_header = existing_text is None
+        result.to_csv(buf, index=False, header=write_header)
+
+        body = (existing_text or "") + buf.getvalue()
+        s3.put_object(
+            Bucket=S3_BUCKET,
+            Key=HISTORY_KEY,
+            Body=body.encode("utf-8"),
+            ContentType="text/csv",
+        )
+        print(f"\nSaved {len(result)} rows → s3://{S3_BUCKET}/{HISTORY_KEY}")
+    else:
+        write_header = not OUT_FILE.exists()
+        result.to_csv(OUT_FILE, index=False, mode="a", header=write_header)
+        print(f"\nSaved {len(result)} rows to {OUT_FILE}")
+
+    mark_ran_today(today_str)
 
 
 # --- entry point ---
