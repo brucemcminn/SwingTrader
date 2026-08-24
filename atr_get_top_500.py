@@ -45,11 +45,12 @@ except Exception:  # pragma: no cover
 class Config:
     # Data source
     nasdaq_file: Path = Path(os.getenv("NASDAQ_FILE", "/tmp/NASDAQ_list.csv"))
-    # If set, fetch a fresh symbol directory to nasdaq_file before building the universe.
-    # NASDAQ Trader publishes a pipe-delimited directory in the same shape this script expects.
+    # NASDAQ Trader's own directory (ftp.nasdaqtrader.com) blocks connections from AWS
+    # IP ranges, so this defaults to a community-maintained GitHub mirror instead, which
+    # publishes the same underlying NASDAQ screener data as JSON (symbol + name fields).
     nasdaq_url: str = os.getenv(
         "NASDAQ_URL",
-        "https://ftp.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt",
+        "https://raw.githubusercontent.com/rreichel3/US-Stock-Symbols/main/nasdaq/nasdaq_full_tickers.json",
     )
 
     # Universe build params
@@ -86,7 +87,8 @@ def always_include_list(cfg: Config) -> list[str]:
 
 def fetch_nasdaq_list(cfg: Config) -> None:
     """
-    Download the current NASDAQ symbol directory to cfg.nasdaq_file.
+    Download the current NASDAQ symbol list to cfg.nasdaq_file, converting to the
+    pipe-delimited Symbol|Security Name format build_raw_universe_from_nasdaq expects.
     Skipped if NASDAQ_URL is unset (falls back to a pre-supplied file).
     """
     if not cfg.nasdaq_url:
@@ -95,9 +97,17 @@ def fetch_nasdaq_list(cfg: Config) -> None:
     resp = requests.get(cfg.nasdaq_url, timeout=30)
     resp.raise_for_status()
 
+    records = resp.json()
+    rows = [
+        f"{r.get('symbol', '').strip().upper()}|{r.get('name', '').strip()}"
+        for r in records
+        if r.get("symbol")
+    ]
+    out_text = "Symbol|Security Name\n" + "\n".join(rows) + "\n"
+
     cfg.nasdaq_file.parent.mkdir(parents=True, exist_ok=True)
-    cfg.nasdaq_file.write_text(resp.text, encoding="utf-8")
-    print(f"Fetched NASDAQ symbol directory → {cfg.nasdaq_file} ({len(resp.text)} bytes)")
+    cfg.nasdaq_file.write_text(out_text, encoding="utf-8")
+    print(f"Fetched NASDAQ symbol list → {cfg.nasdaq_file} ({len(rows)} symbols)")
 
 
 # -------------------- IO HELPERS --------------------
