@@ -1,0 +1,30 @@
+{
+  "family": "swing-trader-daily-scanner",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "executionRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/ecsTaskExecutionRole",
+  "taskRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/swing-trader-task-role",
+  "containerDefinitions": [
+    {
+      "name": "daily-scanner",
+      "image": "<ACCOUNT_ID>.dkr.ecr.us-west-2.amazonaws.com/swing-trader:latest",
+      "command": ["python", "scan_daily_500atr_v3.py"],
+      "environment": [
+        { "name": "S3_BUCKET", "value": "tempestdata-data542" },
+        { "name": "S3_PREFIX", "value": "swing_trader" }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/swing-trader-daily-scanner",
+          "awslogs-region": "us-west-2",
+          "awslogs-stream-prefix": "daily-scanner",
+          "awslogs-create-group": "true"
+        }
+      },
+      "essential": true
+    }
+  ]
+}

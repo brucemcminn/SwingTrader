@@ -1,0 +1,33 @@
+{
+  "family": "swing-trader-universe-builder",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "executionRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/ecsTaskExecutionRole",
+  "taskRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/swing-trader-task-role",
+  "containerDefinitions": [
+    {
+      "name": "universe-builder",
+      "image": "<ACCOUNT_ID>.dkr.ecr.us-west-2.amazonaws.com/swing-trader:latest",
+      "command": ["python", "atr_get_top_500.py"],
+      "environment": [
+        { "name": "OUT_MODE", "value": "s3" },
+        { "name": "S3_BUCKET", "value": "tempestdata-data542" },
+        { "name": "S3_PREFIX", "value": "swing_trader" },
+        { "name": "LOOKBACK_PERIOD", "value": "90d" },
+        { "name": "MIN_PRICE", "value": "5.0" }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/swing-trader-universe-builder",
+          "awslogs-region": "us-west-2",
+          "awslogs-stream-prefix": "universe-builder",
+          "awslogs-create-group": "true"
+        }
+      },
+      "essential": true
+    }
+  ]
+}

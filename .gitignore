@@ -4,11 +4,12 @@ __pycache__/
 *.pyc
 *.log
 *.json
+!deploy/*.json
 *.tmp
 *.csv
 *.pbix
 .DS_Store
-.envx
-.pem
+.env
+*.pem
 .vscode/
 .ipynb_checkpoints/
